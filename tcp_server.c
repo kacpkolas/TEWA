@@ -2,16 +2,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <math.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include "protocol.h"
 
-// Stan jednostki głównej (serwera) - baza pod przyszłe TEWA
-Position3D server_pos = {0.0, 0.0, 15.0}; // np. punkt (0, 0, 15m)
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
-// Rejestr aktywnych radarów
+#define GUI_UDP_PORT 12346
+
+// Stan jednostki głównej (serwera)
+Position3D server_pos = {0.0, 0.0, 15.0};
+
 typedef struct {
     int active;
     RadarRegister info;
@@ -21,13 +27,34 @@ typedef struct {
 RadarNode radar_registry[MAX_RADARS];
 pthread_mutex_t registry_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-// Pomocnicza funkcja gwarantująca odebranie pełnej liczby bajtów w TCP
+int gui_sockfd = -1;
+struct sockaddr_in gui_addr;
+
+void init_gui_socket(void) {
+    gui_sockfd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (gui_sockfd < 0) {
+        perror("socket UDP GUI");
+        return;
+    }
+    memset(&gui_addr, 0, sizeof(gui_addr));
+    gui_addr.sin_family = AF_INET;
+    gui_addr.sin_port = htons(GUI_UDP_PORT);
+    inet_aton("127.0.0.1", &gui_addr.sin_addr);
+}
+
+void send_to_gui(const char *json_msg) {
+    if (gui_sockfd >= 0) {
+        sendto(gui_sockfd, json_msg, strlen(json_msg), 0,
+               (struct sockaddr *)&gui_addr, sizeof(gui_addr));
+    }
+}
+
 int recv_all(int sockfd, void *buf, size_t len) {
     size_t total = 0;
     char *p = (char *)buf;
     while (total < len) {
         ssize_t n = recv(sockfd, p + total, len - total, 0);
-        if (n <= 0) return n; // 0 = rozłączenie, <0 = błąd
+        if (n <= 0) return n;
         total += n;
     }
     return 1;
@@ -69,32 +96,79 @@ void *handle_client(void *arg) {
                    pkt.payload.reg.pos.x, pkt.payload.reg.pos.y, pkt.payload.reg.pos.z,
                    client_ip);
 
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "{\"event\":\"radar\",\"radar_id\":%d,\"x\":%.2f,\"y\":%.2f,\"z\":%.2f,\"active\":1}",
+                     pkt.payload.reg.radar_id,
+                     pkt.payload.reg.pos.x, pkt.payload.reg.pos.y, pkt.payload.reg.pos.z);
+            send_to_gui(msg);
+
             const char *ack = "OK: Radar zarejestrowany";
             send(clientfd, ack, strlen(ack) + 1, 0);
 
         } else if (pkt.type == MSG_RADAR_DATA) {
             RadarData *d = &pkt.payload.data;
-            // Tutaj w przyszłości trafi wywołanie algorytmu TEWA z użyciem server_pos i radar_registry
-            printf("[DANE 10Hz] Radar %d -> Cel #%d | Az: %6.2f° | El: %5.2f° | Dyst: %8.1fm | V: %6.1fm/s\n",
-                   d->radar_id, d->target_id, d->azimuth_deg, d->elevation_deg,
-                   d->range_m, d->velocity_mps);
+
+            Position3D r_pos = {0.0, 0.0, 0.0};
+            int found = 0;
+            pthread_mutex_lock(&registry_mutex);
+            if (registered_slot != -1 && radar_registry[registered_slot].active) {
+                r_pos = radar_registry[registered_slot].info.pos;
+                found = 1;
+            }
+            pthread_mutex_unlock(&registry_mutex);
+
+            if (!found) continue;
+
+            // Przeliczenie ze współrzędnych sferycznych radaru na globalne ENU
+            double az_rad = d->azimuth_deg * (M_PI / 180.0);
+            double el_rad = d->elevation_deg * (M_PI / 180.0);
+            double horiz = d->range_m * cos(el_rad);
+
+            double target_x = r_pos.x + horiz * sin(az_rad);
+            double target_y = r_pos.y + horiz * cos(az_rad);
+            double target_z = r_pos.z + d->range_m * sin(el_rad);
+
+            // Dystans celu względem Jednostki Głównej (HQ)
+            double rel_x = target_x - server_pos.x;
+            double rel_y = target_y - server_pos.y;
+            double rel_z = target_z - server_pos.z;
+            double dist_to_hq = sqrt(rel_x * rel_x + rel_y * rel_y + rel_z * rel_z);
+
+            printf("[DANE 10Hz] Radar %d -> Cel #%d | ENU:(%.0f, %.0f, %.0f) | Dyst. do HQ: %.1fm | V: %.1fm/s\n",
+                   d->radar_id, d->target_id, target_x, target_y, target_z, dist_to_hq, d->velocity_mps);
+
+            char msg[384];
+            snprintf(msg, sizeof(msg),
+                     "{\"event\":\"detection\",\"radar_id\":%d,\"target_id\":%d,"
+                     "\"x\":%.2f,\"y\":%.2f,\"z\":%.2f,\"dist_hq\":%.2f,\"vr\":%.2f,\"ts\":%lu}",
+                     d->radar_id, d->target_id,
+                     target_x, target_y, target_z, dist_to_hq, d->velocity_mps, d->timestamp_ms);
+            send_to_gui(msg);
         }
     }
 
     printf("[SERWER] Rozłączono klienta %s\n", client_ip);
     if (registered_slot != -1) {
+        int r_id = radar_registry[registered_slot].info.radar_id;
         pthread_mutex_lock(&registry_mutex);
         radar_registry[registered_slot].active = 0;
         pthread_mutex_unlock(&registry_mutex);
+
+        char msg[128];
+        snprintf(msg, sizeof(msg), "{\"event\":\"radar\",\"radar_id\":%d,\"active\":0}", r_id);
+        send_to_gui(msg);
     }
 
     close(clientfd);
     return NULL;
 }
 
-int main() {
+int main(void) {
     int sockfd, opt = 1;
     struct sockaddr_in addr;
+
+    init_gui_socket();
 
     sockfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sockfd < 0) { perror("socket"); return 1; }
@@ -110,12 +184,11 @@ int main() {
         perror("bind"); close(sockfd); return 1;
     }
 
-    // Kolejka oczekujących połączeń zwiększona z 1 na MAX_RADARS
     if (listen(sockfd, MAX_RADARS) < 0) {
         perror("listen"); close(sockfd); return 1;
     }
 
-    printf("[SERWER] Jednostka główna uruchomiona na porcie %d. Pozycja serwera: (%.1f, %.1f, %.1f)\n",
+    printf("[SERWER] Jednostka główna uruchomiona na porcie %d. Pozycja HQ: (%.1f, %.1f, %.1f)\n",
            SERVER_PORT, server_pos.x, server_pos.y, server_pos.z);
 
     while (1) {
@@ -134,7 +207,7 @@ int main() {
             close(cargs->clientfd);
             free(cargs);
         } else {
-            pthread_detach(tid); // Automatyczne zwalnianie zasobów wątku po zakończeniu
+            pthread_detach(tid);
         }
     }
 
