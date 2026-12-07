@@ -1,1 +1,6 @@
-.vscode/
+.vscode
+.venv
+__pycache__
+/tc
+/ts
+.vscode
