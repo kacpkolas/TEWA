@@ -1,7 +1,7 @@
 import math
 import unittest
 
-from threat_assessment import (
+from tewa.threat_assessment import (
     CurvilinearThreatModel,
     CurvilinearTrajectoryPredictor,
     LinearThreatModel,

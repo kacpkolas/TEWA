@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tewa"
+version = "0.1.0"
+description = "Threat Evaluation and Weapon Assignment (TEWA) simulation, tracking, and tactical PPI display"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "matplotlib>=3.7",
+]
+
+[tool.setuptools.packages.find]
+include = ["tewa*"]
