@@ -10,6 +10,8 @@ matplotlib.use("QtAgg")
 import matplotlib.pyplot as plt
 import matplotlib.animation as animation
 
+from threat_assessment import LinearThreatModel, ObjectState
+
 # Wyłączenie domyślnych skrótów Matplotlib kolidujących z 'R' (home) i 'C' (back)
 plt.rcParams["keymap.home"] = []
 plt.rcParams["keymap.back"] = []
@@ -23,6 +25,11 @@ HQ_POS = (0.0, 0.0, 15.0)
 MAX_COAST_SEC = 1.5
 RESET_JUMP_M = 3000.0
 RESET_GAP_SEC = 5.0
+THREAT_C_MAX_M = 10000.0
+THREAT_TBH_MAX_S = 120.0
+
+threat_model = LinearThreatModel()
+defended_asset = ObjectState(position=(HQ_POS[0], HQ_POS[1]), velocity=(0.0, 0.0))
 
 lock = threading.Lock()
 radars = {}   # radar_id -> {"x": float, "y": float, "z": float}
@@ -80,6 +87,7 @@ def _create_track(msg, r_var, now_mono):
         "kf_y": AxisKalmanFilter(msg["y"], r_var=r_var),
         "kf_z": AxisKalmanFilter(msg["z"], r_var=r_var),
         "vr": msg["vr"],
+        "samples": 1,
         "last_ts": msg["ts"],
         "last_recv_mono": now_mono,
         "trail": deque([(msg["x"], msg["y"])], maxlen=TRAIL_LENGTH),
@@ -147,6 +155,7 @@ def udp_listener():
                 ey, _ = track["kf_y"].update(msg["y"], dt, r_var)
                 track["kf_z"].update(msg["z"], dt, r_var)
                 track["vr"] = 0.3 * msg["vr"] + 0.7 * track["vr"]
+                track["samples"] += 1
                 track["last_ts"] = msg["ts"]
                 track["last_recv_mono"] = now_mono
                 track["trail"].append((ex, ey))
@@ -333,6 +342,9 @@ def render_scene():
                 "x": px,
                 "y": py,
                 "z": pz,
+                "vx": track["kf_x"].v,
+                "vy": track["kf_y"].v,
+                "samples": track["samples"],
                 "dist_hq": dist_hq,
                 "vr": track["vr"],
                 "trail": list(track["trail"]),
@@ -382,24 +394,53 @@ def render_scene():
         ax_map.scatter([px], [py], s=75, color=color, zorder=6)
         ax_map.text(px + 400, py + 400, label_str, color=color, fontweight="bold", fontsize=10)
 
-        if ui_state["selected_type"] == "target" and ui_state["selected_id"] == key:
+        is_selected = ui_state["selected_type"] == "target" and ui_state["selected_id"] == key
+        if is_selected:
             ax_map.scatter([px], [py], s=340, facecolors="none", edgecolors="#ffffff", linewidths=1.6, zorder=7)
 
-        dist_km = t_data["dist_hq"] / 1000.0
-        approaching = t_data["vr"] < 0
-        if approaching and dist_km < 10.0:
-            status = "ALARM (BLISKO HQ)"
-        elif approaching:
-            status = "ZBLIŻANIE"
-        else:
-            status = "ODDALANIE"
+        threat = threat_model.evaluate(
+            defended_asset,
+            ObjectState(position=(px, py), velocity=(t_data["vx"], t_data["vy"])),
+            c_max=THREAT_C_MAX_M,
+            tbh_max=THREAT_TBH_MAX_S,
+        )
+        t_data["threat"] = threat
+        m = threat.metrics
+        sc = threat.scores
 
-        marker_sel = " [WYBRANY]" if (ui_state["selected_type"] == "target" and ui_state["selected_id"] == key) else ""
+        # Wizualizacja punktu CPA oraz odcinka DCPA dla obiektów zbliżających się
+        if t_data["samples"] >= 2 and m.tcpa_status == "APPROACHING" and m.tcpa <= 600.0:
+            cpa_x, cpa_y = m.cpa
+            alpha_cpa = 0.75 if is_selected else 0.3
+            ax_map.plot([px, cpa_x], [py, cpa_y], linestyle="--", linewidth=1.0, color=color, alpha=alpha_cpa, zorder=4)
+            ax_map.scatter([cpa_x], [cpa_y], marker="x", s=55, color=color, alpha=alpha_cpa, zorder=5)
+            if is_selected:
+                ax_map.plot([cpa_x, HQ_POS[0]], [cpa_y, HQ_POS[1]], linestyle=":", linewidth=1.2, color="#ffffff", alpha=0.7, zorder=4)
+
+        dist_km = t_data["dist_hq"] / 1000.0
+        if m.tcpa_status == "APPROACHING":
+            if sc.combined_score >= 0.7 or (dist_km < 10.0 and t_data["vr"] < 0):
+                status = "ALARM (WYSOKIE ZAGROŻENIE)"
+            else:
+                status = "ZBLIŻANIE DO CPA"
+        elif m.tcpa_status == "PAST_CPA":
+            status = "CPA MINIĘTY / ODDALANIE"
+        elif m.tcpa_status == "AT_CPA":
+            status = "W PUNKCIE CPA"
+        else:
+            status = "BRAK RUCHU WZGL."
+
+        tbh_str = f"{m.tbh:6.1f} s" if math.isfinite(m.tbh) else "   N/D  "
+        cpaiuot_str = f"{m.cpaiuot:6.1f} s" if math.isfinite(m.cpaiuot) else "   N/D  "
+        marker_sel = " [WYBRANY]" if is_selected else ""
         info_lines.extend([
             f"CEL #{t_id}{marker_sel} (Radar {r_id})",
             f"  ENU (X,Y,Z) : ({px:7.0f}, {py:7.0f}, {pz:5.0f}) m",
             f"  Dystans HQ  : {t_data['dist_hq']:8.1f} m ({dist_km:.2f} km)",
             f"  Prędkość Vr : {t_data['vr']:+7.1f} m/s",
+            f"  DCPA / TCPA : {m.dcpa:7.0f} m / {m.tcpa:+6.1f} s",
+            f"  TBH/CPAIUOT : {tbh_str} / {cpaiuot_str}",
+            f"  Ocena [0-1] : CPA={sc.score_cpa:.2f} TBH={sc.score_tbh:.2f}",
             f"  Status      : {status}",
             "",
         ])
@@ -417,11 +458,18 @@ def render_scene():
     elif ui_state["selected_type"] == "target" and ui_state["selected_id"] in targets_copy:
         key = ui_state["selected_id"]
         t_data = targets_copy[key]
-        tti_str = f"{t_data['dist_hq'] / abs(t_data['vr']):.1f} s" if t_data["vr"] < -1.0 else "N/D (oddala się)"
+        m = t_data["threat"].metrics
+        sc = t_data["threat"].scores
+        tbh_ins = f"{m.tbh:.1f} s" if math.isfinite(m.tbh) else "N/D"
+        cpaiuot_ins = f"{m.cpaiuot:.1f} s" if math.isfinite(m.cpaiuot) else "N/D"
         info_lines.extend([
             "=" * 42,
             f"INSPEKCJA CELU #{t_data['target_id']} (Radar {t_data['radar_id']}):",
-            f"  Szac. czas do HQ (TTI): {tti_str}",
+            f"  CPA (X, Y)  : ({m.cpa[0]:.0f}, {m.cpa[1]:.0f}) m",
+            f"  d_CPA / DCPA: {m.d_cpa:.1f} m / {m.dcpa:.1f} m",
+            f"  TCPA / TBH  : {m.tcpa:+.1f} s / {tbh_ins}",
+            f"  CPAIUOT     : {cpaiuot_ins}",
+            f"  Score_CPA   : {sc.score_cpa:.3f} | Score_TBH: {sc.score_tbh:.3f}",
             f"  Długość śladu: {len(t_data['trail'])} próbek",
         ])
 
