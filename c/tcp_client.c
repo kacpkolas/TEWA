@@ -19,12 +19,16 @@
 typedef struct {
     int active;
     int target_id;
-    double x, y, z;       // Aktualna pozycja w globalnym układzie ENU [m]
-    double vx, vy, vz;    // Wektor prędkości w ENU [m/s]
-    double pd;            // Prawdopodobieństwo wykrycia [0.0 - 1.0]
-    double sigma_r;       // Odchylenie std szumu odległości [m]
-    double sigma_deg;     // Odchylenie std szumu kątowego [stopnie]
-    double sigma_v;       // Odchylenie std szumu prędkości radialnej [m/s]
+    double x, y, z;          // Aktualna pozycja w globalnym układzie ENU [m]
+    double vx, vy, vz;       // Wektor prędkości w ENU [m/s]
+    double pd;               // Prawdopodobieństwo wykrycia [0.0 - 1.0]
+    double sigma_r;          // Odchylenie std szumu odległości [m]
+    double sigma_deg;        // Odchylenie std szumu kątowego [stopnie]
+    double sigma_v;          // Odchylenie std szumu prędkości radialnej [m/s]
+    double turn_rate_deg;    // Prędkość kątowa zwrotu [deg/s] (+ zgodnie z ruchem wskazówek)
+    double turn_start_s;     // Czas rozpoczęcia manewru [s]
+    double turn_duration_s;  // Czas trwania manewru [s] (<= 0 oznacza ciągły zwrot)
+    double accel_mps2;       // Przyspieszenie styczne (COS) podczas manewru [m/s^2]
 } SimTarget;
 
 uint64_t current_time_ms(void) {
@@ -62,12 +66,47 @@ int parse_target_line(const char *line, SimTarget *t) {
 
     t->pd = 1.0;
     if ((p = strstr(line, "\"pd\"")))        sscanf(p, "\"pd\"%*[^0-9.-]%lf", &t->pd);
-    if ((p = strstr(line, "\"sigma_r\"")))   sscanf(p, "\"sigma_r\"%*[^0-9.-]%lf", &t->sigma_r);
-    if ((p = strstr(line, "\"sigma_deg\""))) sscanf(p, "\"sigma_deg\"%*[^0-9.-]%lf", &t->sigma_deg);
-    if ((p = strstr(line, "\"sigma_v\"")))   sscanf(p, "\"sigma_v\"%*[^0-9.-]%lf", &t->sigma_v);
+    if ((p = strstr(line, "\"sigma_r\"")))         sscanf(p, "\"sigma_r\"%*[^0-9.-]%lf", &t->sigma_r);
+    if ((p = strstr(line, "\"sigma_deg\"")))       sscanf(p, "\"sigma_deg\"%*[^0-9.-]%lf", &t->sigma_deg);
+    if ((p = strstr(line, "\"sigma_v\"")))         sscanf(p, "\"sigma_v\"%*[^0-9.-]%lf", &t->sigma_v);
+    if ((p = strstr(line, "\"turn_rate_deg\"")))   sscanf(p, "\"turn_rate_deg\"%*[^0-9.-]%lf", &t->turn_rate_deg);
+    if ((p = strstr(line, "\"turn_start_s\"")))    sscanf(p, "\"turn_start_s\"%*[^0-9.-]%lf", &t->turn_start_s);
+    if ((p = strstr(line, "\"turn_duration_s\""))) sscanf(p, "\"turn_duration_s\"%*[^0-9.-]%lf", &t->turn_duration_s);
+    if ((p = strstr(line, "\"accel_mps2\"")))      sscanf(p, "\"accel_mps2\"%*[^0-9.-]%lf", &t->accel_mps2);
 
     t->active = 1;
     return 1;
+}
+
+void step_target_kinematics(SimTarget *t, double sim_time_s, double dt) {
+    int in_maneuver = (sim_time_s >= t->turn_start_s) &&
+                      (t->turn_duration_s <= 0.0 || sim_time_s < t->turn_start_s + t->turn_duration_s);
+
+    if (in_maneuver) {
+        if (t->turn_rate_deg != 0.0) {
+            // Obrót wektora prędkości w ENU (ROT > 0 zgodnie z ruchem wskazówek zegara)
+            double dtheta = t->turn_rate_deg * (M_PI / 180.0) * dt;
+            double c = cos(dtheta);
+            double s = sin(dtheta);
+            double nvx = t->vx * c + t->vy * s;
+            double nvy = -t->vx * s + t->vy * c;
+            t->vx = nvx;
+            t->vy = nvy;
+        }
+        if (t->accel_mps2 != 0.0) {
+            double vh = hypot(t->vx, t->vy);
+            if (vh > 1e-3) {
+                double new_vh = fmax(10.0, vh + t->accel_mps2 * dt);
+                double scale = new_vh / vh;
+                t->vx *= scale;
+                t->vy *= scale;
+            }
+        }
+    }
+
+    t->x += t->vx * dt;
+    t->y += t->vy * dt;
+    t->z += t->vz * dt;
 }
 
 int load_scenario(const char *path, SimTarget targets[], int max_targets) {
@@ -77,7 +116,7 @@ int load_scenario(const char *path, SimTarget targets[], int max_targets) {
         return -1;
     }
 
-    char line[512];
+    char line[1024];
     int count = 0;
     while (fgets(line, sizeof(line), fp) && count < max_targets) {
         if (parse_target_line(line, &targets[count])) {
@@ -178,15 +217,14 @@ int main(int argc, char *argv[]) {
     // 2. Pętla symulacji 10 Hz (skanowanie wszystkich celów w jednej ramce czasowej)
     const double dt = 1.0 / UPDATE_HZ;
     const useconds_t sleep_us = (useconds_t)(dt * 1e6);
+    double sim_time_s = 0.0;
 
     while (1) {
         for (int i = 0; i < target_count; i++) {
             if (!targets[i].active) continue;
 
-            // Krok kinematyczny w globalnym ENU
-            targets[i].x += targets[i].vx * dt;
-            targets[i].y += targets[i].vy * dt;
-            targets[i].z += targets[i].vz * dt;
+            // Krok kinematyczny w globalnym ENU (z obsługą manewrów ROT/COS)
+            step_target_kinematics(&targets[i], sim_time_s, dt);
 
             // Symulacja prawdopodobieństwa wykrycia (Pd)
             if (rand_uniform() > targets[i].pd) {
@@ -205,6 +243,7 @@ int main(int argc, char *argv[]) {
             }
         }
 
+        sim_time_s += dt;
         usleep(sleep_us);
     }
 
