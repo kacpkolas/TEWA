@@ -1,0 +1,4 @@
+{"_info": "Scenariusz 2 (manewrujace cele): turn_rate_deg [deg/s] (+ prawo/- lewo), turn_start_s [s], turn_duration_s [s] (0=ciagly), accel_mps2 [m/s^2]"}
+{"target_id": 201, "x": -16000.0, "y": 11000.0, "z": 2800.0, "vx": 200.0, "vy": -30.0, "vz": 0.0, "pd": 0.95, "sigma_r": 15.0, "sigma_deg": 0.25, "sigma_v": 2.0, "turn_rate_deg": -1.8, "turn_start_s": 0.0, "turn_duration_s": 0.0}
+{"target_id": 202, "x": 15000.0, "y": -14000.0, "z": 3500.0, "vx": -190.0, "vy": 110.0, "vz": -5.0, "pd": 0.92, "sigma_r": 20.0, "sigma_deg": 0.30, "sigma_v": 2.5, "turn_rate_deg": 3.5, "turn_start_s": 15.0, "turn_duration_s": 22.0}
+{"target_id": 203, "x": -14000.0, "y": -13000.0, "z": 1800.0, "vx": 160.0, "vy": 140.0, "vz": 5.0, "pd": 0.94, "sigma_r": 18.0, "sigma_deg": 0.25, "sigma_v": 2.0, "turn_rate_deg": 2.8, "turn_start_s": 10.0, "turn_duration_s": 30.0, "accel_mps2": 1.5}

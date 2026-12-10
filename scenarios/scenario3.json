@@ -1,0 +1,4 @@
+{"_info": "Scenariusz 3 (mieszany): 301=lot prosty na HQ (jak sc.1), 302=szeroki manewr po luku (jak sc.2), 303=ostry skret tuz przed HQ (jak sc.3)"}
+{"target_id": 301, "x": 10772.0, "y": 10865.0, "z": 3344.0, "vx": -170.0, "vy": -170.0, "vz": -15.0, "pd": 0.95, "sigma_r": 15.0, "sigma_deg": 0.25, "sigma_v": 2.0}
+{"target_id": 302, "x": -14000.0, "y": -11000.0, "z": 2400.0, "vx": 160.0, "vy": 120.0, "vz": 5.0, "pd": 0.93, "sigma_r": 18.0, "sigma_deg": 0.25, "sigma_v": 2.0, "turn_rate_deg": 2.6, "turn_start_s": 10.0, "turn_duration_s": 30.0, "accel_mps2": 1.2}
+{"target_id": 303, "x": 0.0, "y": -8500.0, "z": 1800.0, "vx": 0.0, "vy": 280.0, "vz": 0.0, "pd": 0.95, "sigma_r": 15.0, "sigma_deg": 0.25, "sigma_v": 2.0, "turn_rate_deg": 16.0, "turn_start_s": 22.0, "turn_duration_s": 4.5}
