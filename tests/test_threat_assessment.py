@@ -1,3 +1,5 @@
+"""Testy jednostkowe modułu oceny zagrożeń (tewa/threat_assessment.py)."""
+
 import math
 import unittest
 
@@ -14,12 +16,13 @@ from tewa.threat_assessment import (
 
 class TestThreatAssessment(unittest.TestCase):
     def setUp(self) -> None:
+        # Przed każdym testem tworzymy czystą instancję modelu liniowego
         self.model = LinearThreatModel()
 
     def test_stationary_da_approaching_with_offset(self) -> None:
-        # DA w (0, 0), cel w (1000, 1000) leci z prędkością (-100, 0) m/s
-        # CPA powinno być w (0, 1000), d_CPA = 1000 m, DCPA = 1000 m, TCPA = 10 s,
-        # CPAIUOT = 10 s, TBH = 20 s.
+        # Wariant 1 (DA nieruchome): cel leci równolegle do osi X w odległości 1000 m od HQ.
+        # Spodziewane CPA = (0, 1000), d_CPA = 1000 m, DCPA = 1000 m, TCPA = 10 s,
+        # CPAIUOT = 10 s, TBH = 20 s oraz oceny 0.50 (połowa progów c_max=2000, tbh_max=40).
         da = ObjectState(position=(0.0, 0.0), velocity=(0.0, 0.0))
         target = ObjectState(position=(1000.0, 1000.0), velocity=(-100.0, 0.0))
 
@@ -40,6 +43,8 @@ class TestThreatAssessment(unittest.TestCase):
         self.assertAlmostEqual(s.score_tbh, 0.5, places=6)
 
     def test_stationary_da_direct_hit_dcpa_zero(self) -> None:
+        # Kurs kolizyjny wprost na HQ (z południa na północ): DCPA = 0, więc CPAIUOT = 0
+        # i TBH jest równe TCPA (10 s). Score_CPA osiąga maksimum (1.0).
         da = ObjectState(position=(0.0, 0.0), velocity=(0.0, 0.0))
         target = ObjectState(position=(0.0, -500.0), velocity=(0.0, 50.0))
 
@@ -55,7 +60,8 @@ class TestThreatAssessment(unittest.TestCase):
         self.assertAlmostEqual(res.scores.score_tbh, 0.5, places=6)
 
     def test_stationary_da_receding_past_cpa(self) -> None:
-        # Cel już minął CPA i oddala się mimo małej odległości (50 m)
+        # Cel minął już punkt CPA (x=50, leci w +X) i oddala się mimo małej odległości.
+        # TCPA musi być ujemne (PAST_CPA), a znormalizowane zagrożenie równe 0.0.
         da = ObjectState(position=(0.0, 0.0), velocity=(0.0, 0.0))
         target = ObjectState(position=(50.0, 100.0), velocity=(50.0, 0.0))
 
@@ -66,6 +72,9 @@ class TestThreatAssessment(unittest.TestCase):
         self.assertEqual(res.scores.score_tbh, 0.0)
 
     def test_moving_da_relative_motion_and_polyline_tbh(self) -> None:
+        # Wariant 2 (oba obiekty w ruchu): DA płynie na północ (10 m/s), cel na zachód (-10 m/s).
+        # W t = 10 s oba spotykają się w (0, 100) -> DCPA = 0, a łamana d_1 + d_2 + d_3 = 200 m,
+        # co daje TBH = 200 / ||v_o|| = 20 s.
         da = ObjectState(position=(0.0, 0.0), velocity=(0.0, 10.0))
         target = ObjectState(position=(100.0, 100.0), velocity=(-10.0, 0.0))
 
@@ -82,6 +91,8 @@ class TestThreatAssessment(unittest.TestCase):
         self.assertEqual(m.tcpa_status, "APPROACHING")
 
     def test_moving_da_nonzero_dcpa_and_tbh(self) -> None:
+        # Wariant 2 z niezerowym DCPA: wyliczamy analitycznie TCPA = 12 s,
+        # pozycje CPA_1 = (0, 240) oraz CPA_2 = (-20, 250) i sprawdzamy łamaną TBH.
         da = ObjectState(position=(0.0, 0.0), velocity=(0.0, 20.0))
         target = ObjectState(position=(100.0, 250.0), velocity=(-10.0, 0.0))
 
@@ -97,6 +108,8 @@ class TestThreatAssessment(unittest.TestCase):
         self.assertAlmostEqual(m.tbh, expected_tbh, places=6)
 
     def test_no_relative_motion_edge_case(self) -> None:
+        # Przypadek brzegowy ||v_r|| == 0 (oba obiekty mają identyczny wektor prędkości).
+        # Dystans pozostaje stały (200 m), brak dzielenia przez zero, oceny zagrożenia = 0.0.
         da = ObjectState(position=(0.0, 0.0), velocity=(10.0, 5.0))
         target = ObjectState(position=(200.0, 0.0), velocity=(10.0, 5.0))
 
@@ -107,8 +120,8 @@ class TestThreatAssessment(unittest.TestCase):
         self.assertEqual(res.scores.score_tbh, 0.0)
 
     def test_linear_model_aligns_asynchronous_timestamps(self) -> None:
-        # Cel o t=0 w (1000, 1000) z v=(-100, 0), DA o t=2 w (0, 0) nieruchomy.
-        # W t_ref = 2 cel jest już w (800, 1000), więc TCPA od t_ref wynosi 8 s (nie 10 s).
+        # Dane asynchroniczne: cel zmierzono w t=0, DA w t=2.
+        # Model powinien przesunąć cel do t_ref = 2 (z x=1000 na x=800), więc TCPA = 8 s (nie 10 s).
         da = ObjectState(position=(0.0, 0.0), velocity=(0.0, 0.0), timestamp=2.0)
         target = ObjectState(position=(1000.0, 1000.0), velocity=(-100.0, 0.0), timestamp=0.0)
 
@@ -118,8 +131,8 @@ class TestThreatAssessment(unittest.TestCase):
         self.assertAlmostEqual(m.dcpa, 1000.0, places=6)
 
     def test_linear_model_uses_sog_cog_when_velocity_omitted(self) -> None:
+        # Gdy nie podano wektora velocity, model ma wyliczyć go z SOG i COG (ENU: 270° = zachód/-X).
         da = ObjectState(position=(0.0, 0.0))
-        # Kurs 270° (zachód = -X) z SOG = 100 m/s
         target = ObjectState(position=(1000.0, 0.0), sog=100.0, cog_rad=1.5 * math.pi)
 
         m = self.model.compute_metrics(da, target)
@@ -127,6 +140,8 @@ class TestThreatAssessment(unittest.TestCase):
         self.assertAlmostEqual(m.dcpa, 0.0, places=6)
 
     def test_normalization_clipping_nan_and_weights(self) -> None:
+        # Test normalizacji [0, 1]: przycinanie powyżej progu -> 0.0, wartości zerowe -> 1.0,
+        # odporność na NaN -> 0.0 oraz wyliczanie średniej ważonej combined_score.
         s1 = normalize_threat_scores(dcpa=15000.0, tbh=200.0, c_max=10000.0, tbh_max=120.0)
         self.assertEqual(s1.score_cpa, 0.0)
         self.assertEqual(s1.score_tbh, 0.0)
@@ -145,6 +160,8 @@ class TestThreatAssessment(unittest.TestCase):
         self.assertAlmostEqual(s_weighted.combined_score, 0.25 * 0.5 + 0.75 * 1.0, places=6)
 
     def test_curvilinear_matches_linear_when_no_maneuver(self) -> None:
+        # Dla lotu bez manewrów (COS=0, ROT=0) 3-etapowy algorytm krzywoliniowy
+        # (up-CPA -> p-CPA splajn kubiczny -> złoty podział) musi dać wynik zgodny z modelem liniowym.
         da = ObjectState(position=(0.0, 0.0), velocity=(0.0, 0.0))
         target = ObjectState(position=(1000.0, 1000.0), velocity=(-100.0, 0.0))
 
@@ -158,6 +175,8 @@ class TestThreatAssessment(unittest.TestCase):
         self.assertAlmostEqual(curv.metrics.tbh, lin.metrics.tbh, delta=0.5)
 
     def test_curvilinear_receding_past_cpa_zero_threat(self) -> None:
+        # Model krzywoliniowy na lewym brzegu okna czasowego wykrywa oddalanie się celu
+        # (PAST_CPA, tcpa < 0) zamiast fałszywego AT_CPA i zwraca zerowe oceny zagrożenia.
         da = ObjectState(position=(0.0, 0.0), velocity=(0.0, 0.0))
         target = ObjectState(position=(50.0, 100.0), velocity=(50.0, 0.0))
 
@@ -170,6 +189,7 @@ class TestThreatAssessment(unittest.TestCase):
         self.assertEqual(curv.scores.score_tbh, 0.0)
 
     def test_curvilinear_no_relative_motion(self) -> None:
+        # Równoległy ruch w modelu krzywoliniowym -> stały dystans, status NO_RELATIVE_MOTION.
         da = ObjectState(position=(0.0, 0.0), velocity=(10.0, 5.0))
         target = ObjectState(position=(200.0, 0.0), velocity=(10.0, 5.0))
 
@@ -181,6 +201,7 @@ class TestThreatAssessment(unittest.TestCase):
         self.assertEqual(curv.scores.score_tbh, 0.0)
 
     def test_curvilinear_asynchronous_trajectories_and_rot_cos(self) -> None:
+        # Część 1: całkowanie trajektorii ze zmianą prędkości (COS) i skrętem (ROT > 0 -> zwrot ku +Y).
         predictor = CurvilinearTrajectoryPredictor()
         target = ObjectState(
             position=(500.0, 500.0),
@@ -193,6 +214,8 @@ class TestThreatAssessment(unittest.TestCase):
         self.assertEqual(len(traj), 21)
         self.assertGreater(traj[-1].y, 500.0)
 
+        # Część 2: asynchroniczne próbki (DA co 3 s, cel co 2 s przesunięte o 0.5 s).
+        # Metoda powinna zsynchronizować je splajnem i wyznaczyć DCPA ≈ 50 m, TCPA ≈ 9.5 s.
         traj_da = [TrajectoryPoint(t=float(t), x=0.0, y=0.0) for t in range(0, 31, 3)]
         traj_t = [TrajectoryPoint(t=float(t) + 0.5, x=100.0 - 10.0 * (t + 0.5), y=50.0) for t in range(0, 30, 2)]
         da_state = ObjectState(position=(0.0, 0.0), velocity=(0.0, 0.0), timestamp=0.0)
@@ -204,21 +227,22 @@ class TestThreatAssessment(unittest.TestCase):
         self.assertAlmostEqual(m.tcpa, 9.5, delta=0.5)
 
     def test_validation_guards(self) -> None:
-        # Brak duplikatów przy t_horizon == 0
+        # Weryfikacja strażników wejścia:
+        # 1) t_horizon == 0 zwraca pojedynczy punkt (bez duplikatu węzła czasu)
         pts = CurvilinearTrajectoryPredictor().predict(ObjectState(position=(0.0, 0.0)), t_horizon=0.0, dt=1.0)
         self.assertEqual(len(pts), 1)
 
-        # Walidacja węzłów splajnu
+        # 2) Splajn kubiczny odrzuca duplikaty i nieposortowane czasy
         with self.assertRaises(ValueError):
             _fit_natural_cubic_spline([0.0, 1.0, 1.0], [0.0, 1.0, 2.0])
         with self.assertRaises(ValueError):
             _fit_natural_cubic_spline([0.0, 2.0, 1.0], [0.0, 1.0, 2.0])
 
-        # Walidacja parametrów CurvilinearThreatModel
+        # 3) Model odrzuca resolution_s <= 0 (chroni przed nieskończoną pętlą złotego podziału)
         with self.assertRaises(ValueError):
             CurvilinearThreatModel(resolution_s=0.0)
 
-        # Rozłączne okna czasowe trajektorii
+        # 4) Rozłączne przedziały czasowe trajektorii rzucają ValueError zamiast błędnej ekstrapolacji
         traj_a = [TrajectoryPoint(t=0.0, x=0.0, y=0.0), TrajectoryPoint(t=5.0, x=5.0, y=0.0)]
         traj_b = [TrajectoryPoint(t=10.0, x=0.0, y=0.0), TrajectoryPoint(t=15.0, x=5.0, y=0.0)]
         with self.assertRaises(ValueError):
