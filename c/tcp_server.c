@@ -1,12 +1,15 @@
+#include <arpa/inet.h>
+#include <math.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <math.h>
-#include <pthread.h>
 #include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
+#include <unistd.h>
+
+#include "net_utils.h"
 #include "protocol.h"
 
 #ifndef M_PI
@@ -30,7 +33,7 @@ pthread_mutex_t registry_mutex = PTHREAD_MUTEX_INITIALIZER;
 int gui_sockfd = -1;
 struct sockaddr_in gui_addr;
 
-void init_gui_socket(void) {
+void init_gui_socket(int udp_port) {
     gui_sockfd = socket(AF_INET, SOCK_DGRAM, 0);
     if (gui_sockfd < 0) {
         perror("socket UDP GUI");
@@ -38,7 +41,7 @@ void init_gui_socket(void) {
     }
     memset(&gui_addr, 0, sizeof(gui_addr));
     gui_addr.sin_family = AF_INET;
-    gui_addr.sin_port = htons(GUI_UDP_PORT);
+    gui_addr.sin_port = htons((uint16_t)udp_port);
     inet_aton("127.0.0.1", &gui_addr.sin_addr);
 }
 
@@ -47,17 +50,6 @@ void send_to_gui(const char *json_msg) {
         sendto(gui_sockfd, json_msg, strlen(json_msg), 0,
                (struct sockaddr *)&gui_addr, sizeof(gui_addr));
     }
-}
-
-int recv_all(int sockfd, void *buf, size_t len) {
-    size_t total = 0;
-    char *p = (char *)buf;
-    while (total < len) {
-        ssize_t n = recv(sockfd, p + total, len - total, 0);
-        if (n <= 0) return n;
-        total += n;
-    }
-    return 1;
 }
 
 typedef struct {
@@ -91,6 +83,13 @@ void *handle_client(void *arg) {
             }
             pthread_mutex_unlock(&registry_mutex);
 
+            if (registered_slot == -1) {
+                fprintf(stderr, "[SERWER] Limit radarów (%d) osiągnięty, odrzucono połączenie z %s\n",
+                        MAX_RADARS, client_ip);
+                close(clientfd);
+                return NULL;
+            }
+
             printf("[REJESTRACJA] Radar ID=%d (%s) | Pozycja: (%.1f, %.1f, %.1f) | IP: %s\n",
                    pkt.payload.reg.radar_id, pkt.payload.reg.desc,
                    pkt.payload.reg.pos.x, pkt.payload.reg.pos.y, pkt.payload.reg.pos.z,
@@ -104,7 +103,7 @@ void *handle_client(void *arg) {
             send_to_gui(msg);
 
             const char *ack = "OK: Radar zarejestrowany";
-            send(clientfd, ack, strlen(ack) + 1, 0);
+            send_all(clientfd, ack, strlen(ack) + 1);
 
         } else if (pkt.type == MSG_RADAR_DATA) {
             RadarData *d = &pkt.payload.data;
@@ -150,8 +149,8 @@ void *handle_client(void *arg) {
 
     printf("[SERWER] Rozłączono klienta %s\n", client_ip);
     if (registered_slot != -1) {
-        int r_id = radar_registry[registered_slot].info.radar_id;
         pthread_mutex_lock(&registry_mutex);
+        int r_id = radar_registry[registered_slot].info.radar_id;
         radar_registry[registered_slot].active = 0;
         pthread_mutex_unlock(&registry_mutex);
 
@@ -164,32 +163,34 @@ void *handle_client(void *arg) {
     return NULL;
 }
 
-int main(void) {
-    int sockfd, opt = 1;
-    struct sockaddr_in addr;
+int main(int argc, char *argv[]) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    signal(SIGPIPE, SIG_IGN);
 
-    init_gui_socket();
-
-    sockfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (sockfd < 0) { perror("socket"); return 1; }
-
-    setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(SERVER_PORT);
-    addr.sin_addr.s_addr = INADDR_ANY;
-
-    if (bind(sockfd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        perror("bind"); close(sockfd); return 1;
+    int tcp_port = SERVER_PORT;
+    int udp_port = GUI_UDP_PORT;
+    if (argc >= 2) {
+        tcp_port = atoi(argv[1]);
+        if (tcp_port <= 0 || tcp_port > 65535) {
+            fprintf(stderr, "Nieprawidłowy port TCP: %s\n", argv[1]);
+            return 1;
+        }
+    }
+    if (argc >= 3) {
+        udp_port = atoi(argv[2]);
+        if (udp_port <= 0 || udp_port > 65535) {
+            fprintf(stderr, "Nieprawidłowy port UDP: %s\n", argv[2]);
+            return 1;
+        }
     }
 
-    if (listen(sockfd, MAX_RADARS) < 0) {
-        perror("listen"); close(sockfd); return 1;
-    }
+    init_gui_socket(udp_port);
 
-    printf("[SERWER] Jednostka główna uruchomiona na porcie %d. Pozycja HQ: (%.1f, %.1f, %.1f)\n",
-           SERVER_PORT, server_pos.x, server_pos.y, server_pos.z);
+    int sockfd = create_tcp_listener(tcp_port, MAX_RADARS);
+    if (sockfd < 0) return 1;
+
+    printf("[SERWER] Jednostka główna uruchomiona na porcie %d (UDP GUI: %d). Pozycja HQ: (%.1f, %.1f, %.1f)\n",
+           tcp_port, udp_port, server_pos.x, server_pos.y, server_pos.z);
 
     while (1) {
         ClientArgs *cargs = malloc(sizeof(ClientArgs));
